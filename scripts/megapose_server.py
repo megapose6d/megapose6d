@@ -2,12 +2,12 @@
 """
 ZMQ server for MegaPose 6D pose estimation.
 Receives image + object label (bbox optional), returns 6D poses.
-Mesh'ler local models/ klasöründen yüklenir.
 """
 
 import argparse
 import io
 import json
+import os
 import numpy as np
 import pandas as pd
 import torch
@@ -15,15 +15,18 @@ import zmq
 from pathlib import Path
 from PIL import Image
 
+# Set default MEGAPOSE_DATA_DIR before importing megapose
+SCRIPT_DIR = Path(__file__).parent.parent
+if "MEGAPOSE_DATA_DIR" not in os.environ:
+    os.environ["MEGAPOSE_DATA_DIR"] = str(SCRIPT_DIR / "local_data")
+
 # MegaPose imports
 from megapose.inference.types import ObservationTensor, DetectionsType
 from megapose.utils.load_model import load_named_model
 from megapose.datasets.object_dataset import RigidObject, RigidObjectDataset
-from megapose.lib3d.transform import Transform
 from megapose.utils.tensor_collection import PandasTensorCollection
 
-# Default models directory
-MODELS_DIR = Path(__file__).parent.parent / "models"
+MESHES_DIR = SCRIPT_DIR / "meshes"
 
 
 def parse_args():
@@ -49,58 +52,50 @@ def parse_args():
         help="Host to bind to (default: * for all interfaces)",
     )
     parser.add_argument(
-        "--models-dir",
+        "--meshes-dir",
         type=str,
-        default=str(MODELS_DIR),
-        help=f"Directory containing mesh files (default: {MODELS_DIR})",
+        default=str(MESHES_DIR),
+        help=f"Directory containing mesh files (default: {MESHES_DIR})",
     )
     return parser.parse_args()
 
 
-def load_megapose_model(model_name: str, device: torch.device):
-    """Load MegaPose model."""
-    print(f"[INFO] Loading model: {model_name}")
-    model = load_named_model(model_name, device)
-    print(f"[INFO] Model loaded successfully")
-    return model
-
-
-def discover_meshes(models_dir: Path) -> dict:
+def discover_meshes(meshes_dir: Path) -> dict:
     """
-    Discover available mesh files in models directory.
+    Discover available mesh files in meshes directory.
     Returns dict: {label: mesh_path}
     """
     meshes = {}
     extensions = [".obj", ".ply", ".stl", ".glb", ".gltf"]
     
-    if not models_dir.exists():
-        print(f"[WARNING] Models directory not found: {models_dir}")
+    if not meshes_dir.exists():
+        print(f"[WARNING] Meshes directory not found: {meshes_dir}")
         return meshes
     
+    # Recursive search
     for ext in extensions:
-        for mesh_path in models_dir.glob(f"*{ext}"):
+        for mesh_path in meshes_dir.rglob(f"*{ext}"):
             label = mesh_path.stem
-            meshes[label] = mesh_path
             
-        # Also check subdirectories
-        for subdir in models_dir.iterdir():
-            if subdir.is_dir():
-                for mesh_path in subdir.glob(f"*{ext}"):
-                    label = subdir.name
-                    meshes[label] = mesh_path
-                    break
+            if label in meshes:
+                print(f"[WARNING] Duplicate label '{label}' found, ignoring {mesh_path}")
+                continue
+                
+            meshes[label] = mesh_path
     
     return meshes
 
 
-def create_object_dataset(mesh_path: Path, label: str) -> RigidObjectDataset:
-    """Create object dataset from a single mesh file."""
-    rigid_object = RigidObject(
-        label=label,
-        mesh_path=mesh_path,
-        mesh_units="m",
-    )
-    return RigidObjectDataset(objects=[rigid_object])
+def create_object_dataset(meshes: dict) -> RigidObjectDataset:
+    """Create object dataset from all discovered meshes."""
+    rigid_objects = []
+    for label, mesh_path in meshes.items():
+        rigid_objects.append(RigidObject(
+            label=label,
+            mesh_path=mesh_path,
+            mesh_units="m",
+        ))
+    return RigidObjectDataset(rigid_objects)
 
 
 def create_detections(label: str, bbox: list, device: torch.device) -> DetectionsType:
@@ -128,37 +123,21 @@ def create_detections(label: str, bbox: list, device: torch.device) -> Detection
 
 
 def process_request(
-    model,
+    pose_estimator,
     image_bytes: bytes,
     label: str,
-    mesh_path: Path,
     camera_K: np.ndarray,
     bbox: list = None,
     device: torch.device = None,
 ) -> dict:
     """
     Process a pose estimation request.
-    
-    Args:
-        model: MegaPose model
-        image_bytes: RGB image bytes
-        label: Object label
-        mesh_path: Path to mesh file
-        camera_K: 3x3 camera intrinsic matrix
-        bbox: Optional [x1, y1, x2, y2] bounding box
-        device: torch device
-    
-    Returns:
-        Dictionary with poses
     """
     # Decode image
     image = Image.open(io.BytesIO(image_bytes))
     if image.mode != "RGB":
         image = image.convert("RGB")
     image_np = np.array(image)
-    
-    # Create object dataset
-    object_dataset = create_object_dataset(mesh_path, label)
     
     # Create observation tensor
     observation = ObservationTensor.from_numpy(
@@ -180,7 +159,7 @@ def process_request(
     
     # Run inference
     with torch.no_grad():
-        output, extra_data = model.run_inference_pipeline(
+        output, extra_data = pose_estimator.run_inference_pipeline(
             observation=observation,
             detections=detections,
             run_detector=run_detector,
@@ -192,16 +171,15 @@ def process_request(
     poses = []
     if output is not None and len(output) > 0:
         for i in range(len(output)):
-            pose_tensor = output.poses[i]  # [4,4] transformation matrix
+            pose_tensor = output.poses[i]
             T = pose_tensor.cpu().numpy()
             translation = T[:3, 3].tolist()
             
             from scipy.spatial.transform import Rotation
             rotation = Rotation.from_matrix(T[:3, :3])
-            quaternion = rotation.as_quat().tolist()  # [x, y, z, w]
-            quaternion = [quaternion[3], quaternion[0], quaternion[1], quaternion[2]]  # [w, x, y, z]
+            quaternion = rotation.as_quat().tolist()
+            quaternion = [quaternion[3], quaternion[0], quaternion[1], quaternion[2]]
             
-            # Get score if available
             score = 1.0
             if hasattr(output, 'infos') and 'pose_score' in output.infos.columns:
                 score = float(output.infos.iloc[i]['pose_score'])
@@ -222,23 +200,32 @@ def serialize_response(response: dict) -> bytes:
 
 def main():
     args = parse_args()
-    models_dir = Path(args.models_dir)
+    meshes_dir = Path(args.meshes_dir)
 
     # Discover available meshes
-    meshes = discover_meshes(models_dir)
-    print(f"[INFO] Found {len(meshes)} mesh(es) in {models_dir}:")
+    meshes = discover_meshes(meshes_dir)
+    print(f"[INFO] Found {len(meshes)} mesh(es) in {meshes_dir}:")
     for label, path in meshes.items():
         print(f"  - {label}: {path.name}")
     
     if not meshes:
-        print(f"[WARNING] No meshes found! Add .obj/.ply/.stl files to {models_dir}")
+        print(f"[ERROR] No meshes found! Add .obj/.ply/.stl files to {meshes_dir}")
+        print(f"[ERROR] Cannot start server without meshes.")
+        return
+
+    # Create object dataset from all meshes
+    object_dataset = create_object_dataset(meshes)
+    print(f"[INFO] Created object dataset with {len(object_dataset)} objects")
 
     # Setup device
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[INFO] Device: {device}")
 
-    # Load model
-    model = load_megapose_model(args.model, device)
+    # Load model with object dataset
+    print(f"[INFO] Loading model: {args.model}")
+    pose_estimator = load_named_model(args.model, object_dataset)
+    pose_estimator = pose_estimator.cuda()
+    print(f"[INFO] Model loaded successfully")
 
     # Setup ZMQ
     context = zmq.Context()
@@ -262,7 +249,7 @@ def main():
             image_bytes = frames[1]
             
             label = metadata.get("label")
-            bbox = metadata.get("bbox")  # Optional [x1, y1, x2, y2]
+            bbox = metadata.get("bbox")
             
             bbox_str = f", bbox: {bbox}" if bbox else ", no bbox (using detector)"
             print(f"[INFO] Request - label: {label}{bbox_str}, image: {len(image_bytes)} bytes")
@@ -275,14 +262,12 @@ def main():
                     available = list(meshes.keys())
                     raise ValueError(f"Unknown label '{label}'. Available: {available}")
                 
-                mesh_path = meshes[label]
                 camera_K = np.array(metadata["camera_K"])
                 
                 result = process_request(
-                    model=model,
+                    pose_estimator=pose_estimator,
                     image_bytes=image_bytes,
                     label=label,
-                    mesh_path=mesh_path,
                     camera_K=camera_K,
                     bbox=bbox,
                     device=device,
