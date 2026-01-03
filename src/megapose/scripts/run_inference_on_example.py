@@ -75,7 +75,7 @@ def load_detections(
 
 def make_object_dataset(example_dir: Path) -> RigidObjectDataset:
     rigid_objects = []
-    mesh_units = "mm"
+    mesh_units = "m"
     object_dirs = (example_dir / "meshes").iterdir()
     for object_dir in object_dirs:
         label = object_dir.name
@@ -86,7 +86,6 @@ def make_object_dataset(example_dir: Path) -> RigidObjectDataset:
                 mesh_path = fn
         assert mesh_path, f"couldnt find a obj or ply mesh for {label}"
         rigid_objects.append(RigidObject(label=label, mesh_path=mesh_path, mesh_units=mesh_units))
-        # TODO: fix mesh units
     rigid_object_dataset = RigidObjectDataset(rigid_objects)
     return rigid_object_dataset
 
